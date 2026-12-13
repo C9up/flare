@@ -198,16 +198,24 @@ function inspect(value: unknown): string {
 }
 
 function safeJson(value: unknown): string {
-	const seen = new WeakSet<object>();
+	// The objects from the root down to the one being written. Only one of
+	// them is a cycle: an object met again on a sibling branch is written
+	// again, as `JSON.stringify` and `node:util.format` do.
+	const ancestors: object[] = [];
 	try {
-		const json = JSON.stringify(value, (_key, inner: unknown) => {
-			if (typeof inner === "bigint") return `${inner}n`;
-			if (inner !== null && typeof inner === "object") {
-				if (seen.has(inner)) return "[Circular]";
-				seen.add(inner);
-			}
-			return inner;
-		});
+		const json = JSON.stringify(
+			value,
+			function (this: unknown, _key, inner: unknown) {
+				if (typeof inner === "bigint") return `${inner}n`;
+				if (inner === null || typeof inner !== "object") return inner;
+				// `this` holds `inner`: whatever was entered after it is done.
+				while (ancestors.length > 0 && ancestors.at(-1) !== this)
+					ancestors.pop();
+				if (ancestors.includes(inner)) return "[Circular]";
+				ancestors.push(inner);
+				return inner;
+			},
+		);
 		return json ?? String(value);
 	} catch {
 		return "[Unserializable]";

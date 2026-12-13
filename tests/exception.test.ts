@@ -162,6 +162,24 @@ describe("format", () => {
 		expect(format("%j", [loop])).toBe('{"self":"[Circular]"}');
 	});
 
+	it("writes an object reached twice without a cycle both times", () => {
+		const leaf = { status: "ready" };
+		expect(format("%j", [{ latest: leaf, previous: leaf }])).toBe(
+			'{"latest":{"status":"ready"},"previous":{"status":"ready"}}',
+		);
+		expect(format("%j", [[leaf, [leaf]]])).toBe(
+			'[{"status":"ready"},[{"status":"ready"}]]',
+		);
+		const node: { leaf: object; children: unknown[] } = {
+			leaf,
+			children: [],
+		};
+		node.children.push({ leaf, parent: node });
+		expect(format("%j", [node])).toBe(
+			'{"leaf":{"status":"ready"},"children":[{"leaf":{"status":"ready"},"parent":"[Circular]"}]}',
+		);
+	});
+
 	it("drops %c, which only styles a browser console", () => {
 		expect(format("%cbold", ["color: red"])).toBe("bold");
 	});
