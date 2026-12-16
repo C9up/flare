@@ -213,14 +213,64 @@ function fill(type: string, value: unknown): string {
 	}
 }
 
+/**
+ * `%s`: a string, a number or a symbol as `String` writes it, an object as
+ * `util.inspect` writes it at depth 0, unless the object brings its own
+ * `toString` or `Symbol.toPrimitive`: that one is called, as `util.format`
+ * does. When it throws, the object is written as an object.
+ */
 function formatString(value: unknown): string {
-	if (typeof value === "bigint") return `${value}n`;
+	if (typeof value === "bigint" || typeof value === "number")
+		return primitive(value);
 	if (typeof value === "symbol") return value.toString();
-	if (value instanceof Error)
-		return attempt(() => String(value), undefined) ?? errorText(value);
-	if (value !== null && typeof value === "object")
-		return inspect(value, DEPTH.s);
-	return String(value);
+	if (value === null || typeof value !== "object") return String(value);
+	if (hasBuiltInToString(value)) return inspect(value, DEPTH.s);
+	return attempt(() => String(value), undefined) ?? inspect(value, DEPTH.s);
+}
+
+/**
+ * Whether the nearest `toString` or `Symbol.toPrimitive` up an object's
+ * prototypes is the engine's own (or there is none), as `util.format`
+ * checks. Read through descriptors: no getter is called.
+ */
+function hasBuiltInToString(value: object): boolean {
+	let holder: object | null = value;
+	while (
+		holder !== null &&
+		!hasOwn(holder, "toString") &&
+		!hasOwn(holder, Symbol.toPrimitive)
+	)
+		holder = Object.getPrototypeOf(holder);
+	if (holder === null) return true;
+	if (holder === value) return false;
+	const made: unknown = Object.getOwnPropertyDescriptor(
+		holder,
+		"constructor",
+	)?.value;
+	return typeof made === "function" && isNative(made);
+}
+
+const FUNCTION_SOURCE = Function.prototype.toString;
+
+/**
+ * Whether a constructor is one of the engine's own. `util.format` checks the
+ * name against the globals it saw at startup; the source text, which every
+ * engine writes `[native code]` for its own functions, also holds for an
+ * object from another realm.
+ */
+function isNative(made: object): boolean {
+	const source: unknown = attempt(
+		() => Reflect.apply(FUNCTION_SOURCE, made, []),
+		"",
+	);
+	return (
+		typeof source === "string" && /\{\s*\[native code\]\s*\}$/.test(source)
+	);
+}
+
+/** Whether `object` holds `key` itself. Not `Object.hasOwn`, which older engines lack. */
+function hasOwn(object: object, key: PropertyKey): boolean {
+	return Object.getOwnPropertyDescriptor(object, key) !== undefined;
 }
 
 /**
@@ -268,41 +318,332 @@ function write(
 	if (value === null || typeof value !== "object")
 		return spend(budget, primitive(value));
 	if (ancestors.includes(value)) return spend(budget, "[Circular]");
-	if (value instanceof Error) return spend(budget, errorText(value));
 	if (value instanceof Date) return spend(budget, dateText(value));
+	const name = className(value);
+	const tag = tagOf(value);
+	if (value instanceof Error)
+		return writeError(value, name, tag, depth, ancestors, budget);
 	const array = Array.isArray(value);
-	const name = array ? "Array" : className(value);
-	if (depth < 0)
-		return spend(
-			budget,
-			name === "" ? "[Object: null prototype]" : `[${name}]`,
-		);
-	// The brackets and their spaces.
-	budget.left -= 4;
-	ancestors.push(value);
-	const entries = array
-		? arrayEntries(value, depth - 1, ancestors, budget)
-		: objectEntries(value, depth - 1, ancestors, budget);
-	ancestors.pop();
+	const mapSize = array ? undefined : sizeOf(value, MAP_SIZE);
+	const setSize =
+		array || mapSize !== undefined ? undefined : sizeOf(value, SET_SIZE);
+	const kind = array
+		? "Array"
+		: mapSize !== undefined
+			? "Map"
+			: setSize !== undefined
+				? "Set"
+				: "Object";
+	const size = array ? value.length : (mapSize ?? setSize ?? 0);
+	const keys = ownKeys(value, array);
+	const prefix =
+		(kind === "Object" || kind === "Array") && name === kind && tag === ""
+			? ""
+			: prefixOf(name, tag, kind, kind === "Object" ? "" : `(${size})`);
 	const [open, close] = array ? ["[", "]"] : ["{", "}"];
-	const body =
-		entries.length === 0
-			? `${open}${close}`
-			: `${open} ${entries.join(", ")} ${close}`;
-	if (name === "Object" || name === "Array") return body;
-	return name === "" ? `[Object: null prototype] ${body}` : `${name} ${body}`;
+	// An empty object is written whole, however deep.
+	if (size === 0 && keys.length === 0)
+		return spend(budget, `${prefix}${open}${close}`);
+	if (depth < 0) return spend(budget, beyondDepth(name, tag, kind));
+	// The prefix, the brackets and their spaces.
+	budget.left -= prefix.length + 4;
+	ancestors.push(value);
+	const entries: string[] = [];
+	if (array) arrayEntries(value, entries, depth - 1, ancestors, budget);
+	else if (mapSize !== undefined)
+		collectionEntries(value, MAP_ENTRIES, mapSize, entries, {
+			depth: depth - 1,
+			ancestors,
+			budget,
+		});
+	else if (setSize !== undefined)
+		collectionEntries(value, SET_VALUES, setSize, entries, {
+			depth: depth - 1,
+			ancestors,
+			budget,
+		});
+	propertyEntries(value, keys, entries, depth - 1, ancestors, budget);
+	ancestors.pop();
+	return entries.length === 0
+		? `${prefix}${open}${close}`
+		: `${prefix}${open} ${entries.join(", ")} ${close}`;
+}
+
+/** What `util.inspect` writes for an object it does not go into: `[Map]`. */
+function beyondDepth(name: string, tag: string, kind: string): string {
+	const label = prefixOf(name, tag, kind).slice(0, -1);
+	return name === "" ? label : `[${label}]`;
+}
+
+/**
+ * What `util.inspect` writes before an object's brackets: its class, its
+ * size, and its `Symbol.toStringTag` when the class name does not already
+ * say it (`M(1) [Map]`). `name` is `""` for a null prototype.
+ */
+function prefixOf(name: string, tag: string, kind: string, size = ""): string {
+	if (name === "")
+		return tag !== "" && tag !== kind
+			? `[${kind}${size}: null prototype] [${tag}] `
+			: `[${kind}${size}: null prototype] `;
+	if (tag === "") return `${name}${size} `;
+	const position = name.indexOf(tag);
+	const end = position + tag.length;
+	const named =
+		position !== -1 &&
+		(end === name.length ||
+			name.charAt(end) !== name.charAt(end).toLowerCase());
+	return named ? `${name}${size} ` : `${name}${size} [${tag}] `;
+}
+
+/**
+ * The object's `Symbol.toStringTag` when it is a string that is not an own
+ * enumerable property, as `util.inspect` reads it. NAMED DEVIATION: a tag
+ * held by a getter is left out, where `util.inspect` calls it; flare calls
+ * no accessor.
+ */
+function tagOf(value: object): string {
+	let holder: object | null = value;
+	while (holder !== null) {
+		const descriptor = Object.getOwnPropertyDescriptor(
+			holder,
+			Symbol.toStringTag,
+		);
+		if (descriptor !== undefined) {
+			if (holder === value && descriptor.enumerable) return "";
+			const tag: unknown = descriptor.value;
+			return typeof tag === "string" ? tag : "";
+		}
+		holder = Object.getPrototypeOf(holder);
+	}
+	return "";
+}
+
+const MAP_SIZE = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
+const SET_SIZE = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const MAP_ENTRIES = Map.prototype.entries;
+const SET_VALUES = Set.prototype.values;
+
+/**
+ * The size of a Map or a Set, read through the engine's own getter, which
+ * throws for anything else: `undefined` when `value` is not one. Unlike
+ * `instanceof`, this holds for a Map from another realm and is not fooled
+ * by an object whose prototype is `Map.prototype`.
+ */
+function sizeOf(
+	value: object,
+	getter: (() => unknown) | undefined,
+): number | undefined {
+	if (getter === undefined) return undefined;
+	const size: unknown = attempt(() => Reflect.apply(getter, value, []), "");
+	return typeof size === "number" ? size : undefined;
+}
+
+/** Where the entries of an object are written: how deep, inside what, from what budget. */
+interface Place {
+	depth: number;
+	ancestors: object[];
+	budget: Budget;
+}
+
+/**
+ * A Map's `key => value` pairs or a Set's values, read through the engine's
+ * own iterator, the first `ARRAY_ITEMS` of them.
+ */
+function collectionEntries(
+	collection: object,
+	iterate: () => Iterator<unknown>,
+	size: number,
+	entries: string[],
+	{ depth, ancestors, budget }: Place,
+): void {
+	const shown = Math.min(size, ARRAY_ITEMS);
+	const iterator: Iterator<unknown> = Reflect.apply(iterate, collection, []);
+	for (let index = 0; index < shown; index++) {
+		if (spent(entries, budget)) return;
+		const next = iterator.next();
+		if (next.done) break;
+		// The comma and space before the entry.
+		budget.left -= 2;
+		const item: unknown = next.value;
+		if (iterate === MAP_ENTRIES && Array.isArray(item)) {
+			const key = write(item[0], depth, ancestors, budget);
+			budget.left -= 4;
+			entries.push(`${key} => ${write(item[1], depth, ancestors, budget)}`);
+		} else entries.push(write(item, depth, ancestors, budget));
+	}
+	moreItems(entries, size - shown);
+}
+
+/** Whether the budget is spent; the first time, the entries end with `...`. */
+function spent(entries: string[], budget: Budget): boolean {
+	if (budget.left > 0) return false;
+	if (entries.at(-1) !== "...") entries.push("...");
+	return true;
+}
+
+function moreItems(entries: string[], more: number): void {
+	if (more > 0) entries.push(`... ${more} more item${more === 1 ? "" : "s"}`);
+}
+
+/**
+ * An error as `util.inspect` writes it: its stack, then its own enumerable
+ * properties and its `cause` and `errors` in braces. The stack is written
+ * as the engine wrote it. NAMED DEVIATIONS: its lines are not indented to
+ * the error's depth (the rest is on one line), and the frames it shares
+ * with its cause are not folded into `... N lines matching cause stack
+ * trace ...`.
+ */
+function writeError(
+	error: Error,
+	name: string,
+	tag: string,
+	depth: number,
+	ancestors: object[],
+	budget: Budget,
+): string {
+	const keys = ownKeys(error, false);
+	const base = spend(budget, errorText(error, name, tag, keys));
+	if (keys.length === 0) return base;
+	if (depth < 0) return spend(budget, beyondDepth(name, tag, "Error"));
+	// The braces and their spaces.
+	budget.left -= 4;
+	ancestors.push(error);
+	const entries: string[] = [];
+	propertyEntries(error, keys, entries, depth - 1, ancestors, budget);
+	ancestors.pop();
+	return entries.length === 0 ? base : `${base} { ${entries.join(", ")} }`;
+}
+
+/** What `attempt` returns when a read threw. */
+const THREW = Symbol("threw");
+
+/**
+ * An error's stack, or `[Name: message]` when it has none that can be read,
+ * with its class named as `util.inspect` names it (`MyError [Error]: ...`).
+ * `keys` loses the properties the stack already shows and gains `cause`
+ * and `errors`, as in `util.inspect`.
+ */
+function errorText(
+	error: Error,
+	made: string,
+	tag: string,
+	keys: (string | symbol)[],
+): string {
+	const read: unknown = attempt(() => error.stack, undefined);
+	const stack = typeof read === "string" && read !== "" ? read : summary(error);
+	const message: unknown = attempt<unknown>(() => error.message, THREW);
+	const name: unknown = attempt<unknown>(() => error.name, THREW);
+	removeKey(keys, "stack");
+	if (
+		message !== THREW &&
+		(typeof message !== "string" || stack.includes(message))
+	)
+		removeKey(keys, "message");
+	if (name !== THREW && (typeof name !== "string" || stack.includes(name)))
+		removeKey(keys, "name");
+	if (hasOwn(error, "cause") && !keys.includes("cause")) keys.push("cause");
+	const errors: unknown = Object.getOwnPropertyDescriptor(
+		error,
+		"errors",
+	)?.value;
+	if (Array.isArray(errors) && !keys.includes("errors")) keys.push("errors");
+	// Unlike util.inspect, which adds the class to it, a name that is not a
+	// string leaves the stack as the engine wrote it.
+	const improved =
+		typeof name === "string" || name === THREW || name == null
+			? improveStack(
+					stack,
+					made,
+					typeof name === "string" ? name : "Error",
+					tag,
+				)
+			: stack;
+	const found =
+		typeof message === "string" && message !== ""
+			? improved.indexOf(message)
+			: -1;
+	const after =
+		found > 0 && typeof message === "string" ? found + message.length : 0;
+	return improved.includes("\n    at", after) ? improved : `[${improved}]`;
+}
+
+/** `Error.prototype.toString`'s text, or `Error` when it throws. */
+function summary(error: Error): string {
+	const text: unknown = attempt(
+		() => Reflect.apply(ERROR_TO_STRING, error, []),
+		undefined,
+	);
+	return typeof text === "string" ? text : "Error";
+}
+
+const ERROR_TO_STRING = Error.prototype.toString;
+
+/**
+ * The stack's first word made the class name when they differ, as
+ * `util.inspect` does for an error whose stack looks ordinary: a class
+ * `MyError` that kept the name `Error` reads `MyError [Error]: ...`.
+ */
+function improveStack(
+	stack: string,
+	made: string,
+	name: string,
+	tag: string,
+): string {
+	let length = name.length;
+	const ordinary =
+		name.endsWith("Error") &&
+		stack.startsWith(name) &&
+		(stack.length === length ||
+			stack.charAt(length) === ":" ||
+			stack.charAt(length) === "\n");
+	if (made !== "" && !ordinary) return stack;
+	let fallback = "Error";
+	if (made === "") {
+		const start =
+			/^([A-Z][a-z_ A-Z0-9[\]()-]+)(?::|\n {4}at)/.exec(stack) ??
+			/^([a-z_A-Z0-9-]*Error)$/.exec(stack);
+		const word = start?.[1] ?? "";
+		length = word.length;
+		if (word !== "") fallback = word;
+	}
+	const prefix = prefixOf(made, tag, fallback).slice(0, -1);
+	if (name === prefix) return stack;
+	if (prefix.includes(name))
+		return length === 0
+			? `${prefix}: ${stack}`
+			: `${prefix}${stack.slice(length)}`;
+	return `${prefix} [${name}]${stack.slice(length)}`;
+}
+
+function removeKey(keys: (string | symbol)[], key: string): void {
+	const index = keys.indexOf(key);
+	if (index !== -1) keys.splice(index, 1);
+}
+
+/**
+ * An object's own enumerable keys, its symbols after its strings, as
+ * `util.inspect` lists them. NAMED DEVIATION: an array lists only its
+ * symbols, not the string keys it may hold besides its items, which only a
+ * walk over every index would find.
+ */
+function ownKeys(object: object, array: boolean): (string | symbol)[] {
+	const keys: (string | symbol)[] = array ? [] : Object.keys(object);
+	for (const symbol of Object.getOwnPropertySymbols(object))
+		if (Object.prototype.propertyIsEnumerable.call(object, symbol))
+			keys.push(symbol);
+	return keys;
 }
 
 function arrayEntries(
 	array: readonly unknown[],
+	entries: string[],
 	depth: number,
 	ancestors: object[],
 	budget: Budget,
-): string[] {
-	const entries: string[] = [];
+): void {
 	const shown = Math.min(array.length, ARRAY_ITEMS);
 	for (let index = 0; index < shown; index++) {
-		if (budget.left <= 0) return [...entries, "..."];
+		if (spent(entries, budget)) return;
 		// The comma and space before the item.
 		budget.left -= 2;
 		const descriptor = Object.getOwnPropertyDescriptor(array, String(index));
@@ -312,31 +653,36 @@ function arrayEntries(
 				: property(descriptor, depth, ancestors, budget),
 		);
 	}
-	const more = array.length - shown;
-	if (more > 0) entries.push(`... ${more} more item${more === 1 ? "" : "s"}`);
-	return entries;
+	moreItems(entries, array.length - shown);
 }
 
-function objectEntries(
+/** `key: value` entries; a key that is not enumerable (`cause`) is written `[cause]`. */
+function propertyEntries(
 	object: object,
+	keys: readonly (string | symbol)[],
+	entries: string[],
 	depth: number,
 	ancestors: object[],
 	budget: Budget,
-): string[] {
-	const entries: string[] = [];
-	for (const key of Object.keys(object)) {
-		if (budget.left <= 0) return [...entries, "..."];
+): void {
+	for (const key of keys) {
+		if (spent(entries, budget)) return;
 		const descriptor = Object.getOwnPropertyDescriptor(object, key);
 		if (descriptor === undefined) continue;
 		// The colon after the key, the comma before the entry.
 		budget.left -= 4;
-		const label = spend(
-			budget,
-			/^[A-Za-z_$][\w$]*$/.test(key) ? key : quote(key),
+		const label = spend(budget, keyText(key));
+		entries.push(
+			`${descriptor.enumerable ? label : `[${label}]`}: ${property(descriptor, depth, ancestors, budget)}`,
 		);
-		entries.push(`${label}: ${property(descriptor, depth, ancestors, budget)}`);
 	}
-	return entries;
+}
+
+/** A property key as `util.inspect` writes it: bare, quoted, or `Symbol(...)`. */
+function keyText(key: string | symbol): string {
+	if (typeof key === "symbol") return escapeText(String(key), true);
+	if (key === "__proto__") return "['__proto__']";
+	return /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) ? key : quote(key);
 }
 
 /** A property's value; an accessor is named, not called, as `util.inspect` does. */
@@ -369,7 +715,6 @@ const ESCAPES: Readonly<Record<string, string>> = {
 	"\r": "\\r",
 	"\b": "\\b",
 	"\f": "\\f",
-	"\v": "\\v",
 };
 
 /** A string quoted as `util.inspect` quotes it, cut after `STRING_CHARS`. */
@@ -379,39 +724,41 @@ function quote(text: string): string {
 		? "'"
 		: !shown.includes('"')
 			? '"'
-			: !shown.includes("`")
+			: !shown.includes("`") && !shown.includes("${")
 				? "`"
 				: "'";
-	const escaped = shown.replace(
-		// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this escapes
-		/[\\'"`\x00-\x1f\x7f]/g,
-		(char) => {
-			if (char === mark || char === "\\") return `\\${char}`;
-			if (char === "'" || char === '"' || char === "`") return char;
-			return (
-				ESCAPES[char] ??
-				`\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`
-			);
-		},
-	);
+	const escaped = escapeText(shown, mark === "'");
 	const more = text.length - shown.length;
 	return more > 0
 		? `${mark}${escaped}${mark}... ${more} more character${more === 1 ? "" : "s"}`
 		: `${mark}${escaped}${mark}`;
 }
 
+/**
+ * Control characters, lone surrogates, the backslash and, when `single`,
+ * the single quote escaped as `util.inspect` escapes them.
+ */
+function escapeText(text: string, single: boolean): string {
+	return text.replace(
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this escapes
+		/[\ud800-\udbff][\udc00-\udfff]|[\x00-\x1f'\\\x7f-\x9f\ud800-\udfff]/g,
+		(char) => {
+			if (char.length === 2) return char;
+			if (char === "'") return single ? "\\'" : char;
+			if (char === "\\") return "\\\\";
+			const code = char.charCodeAt(0);
+			if (code >= 0xd800) return `\\u${code.toString(16)}`;
+			return (
+				ESCAPES[char] ??
+				`\\x${code.toString(16).toUpperCase().padStart(2, "0")}`
+			);
+		},
+	);
+}
+
 function functionText(value: { readonly name: string }): string {
 	const name: unknown = attempt(() => value.name, "");
 	return `[Function: ${typeof name === "string" && name !== "" ? name : "(anonymous)"}]`;
-}
-
-/** An error's stack, or `[name: message]` when it has none that can be read. */
-function errorText(error: Error): string {
-	const stack: unknown = attempt(() => error.stack, undefined);
-	if (typeof stack === "string") return stack;
-	const name = attempt(() => String(error.name), "Error");
-	const message = attempt(() => String(error.message), "");
-	return `[${name}: ${message}]`;
 }
 
 function dateText(date: Date): string {

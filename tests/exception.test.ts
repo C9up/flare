@@ -281,6 +281,91 @@ describe("format", () => {
 		expect(error.status).toBe(400);
 	});
 
+	it("writes an error under %s with its stack, as util.format does", () => {
+		const plain = new Error("x");
+		expect(format("%s", [plain])).toBe(plain.stack);
+		// A class that kept the name Error is named as util.inspect names it.
+		class Broken extends Error {}
+		const mine = new Broken("m");
+		Object.defineProperty(mine, "stack", {
+			value: "Error: m\n    at here (file.js:1:1)",
+		});
+		expect(format("%s", [mine])).toBe(
+			"Broken [Error]: m\n    at here (file.js:1:1)",
+		);
+		const coded = Object.assign(new Error("p"), { code: "E_X" });
+		expect(format("%s", [coded])).toBe(`${coded.stack} { code: 'E_X' }`);
+		const caused = new Error("c", { cause: { secret: { x: 1 } } });
+		expect(format("%s", [caused])).toBe(
+			`${caused.stack} { [cause]: [Object] }`,
+		);
+		expect(format("%O", [{ error: plain }])).toBe(`{ error: ${plain.stack} }`);
+		const many = new AggregateError([new Error("a")], "all");
+		expect(format("%s", [many])).toMatch(/ \{ \[errors\]: \[Array\] \}$/);
+		// A toString of its own is what %s writes, an Exception's included.
+		const E_DOWN = createError("down", "E_DOWN", 503);
+		const down = new E_DOWN();
+		expect(format("%s", [down])).toBe(down.toString());
+		expect(format("%s", [down])).toMatch(/\[E_DOWN\]: down$/);
+		class Money {
+			toString(): string {
+				return "12 EUR";
+			}
+		}
+		expect(format("%s", [new Money()])).toBe("12 EUR");
+		expect(format("%s %s", [-0, 0])).toBe("-0 0");
+	});
+
+	it("writes the entries of a Map and a Set", () => {
+		expect(format("%o", [new Map([[1, 2]])])).toBe("Map(1) { 1 => 2 }");
+		expect(format("%s", [new Map([[1, 2]])])).toBe("Map(1) { 1 => 2 }");
+		expect(format("%o", [new Set([1])])).toBe("Set(1) { 1 }");
+		expect(format("%s", [new Set([1, "a"])])).toBe("Set(2) { 1, 'a' }");
+		expect(format("%O", [new Map([["a", { b: 1 }]])])).toBe(
+			"Map(1) { 'a' => { b: 1 } }",
+		);
+		expect(format("%O", [{ m: new Map([[1, { a: { b: 1 } }]]) }])).toBe(
+			"{ m: Map(1) { 1 => { a: [Object] } } }",
+		);
+		expect(format("%s", [{ m: new Map(), s: new Set([1]), o: {} }])).toBe(
+			"{ m: Map(0) {}, s: [Set], o: {} }",
+		);
+		expect(format("%O", [Object.assign(new Map([[1, 2]]), { extra: 3 })])).toBe(
+			"Map(1) { 1 => 2, extra: 3 }",
+		);
+		class Registry extends Map<number, number> {}
+		expect(format("%O", [new Registry([[1, 2]])])).toBe(
+			"Registry(1) [Map] { 1 => 2 }",
+		);
+		const loop = new Map<unknown, unknown>();
+		loop.set(loop, loop);
+		expect(format("%O", [loop])).toBe("Map(1) { [Circular] => [Circular] }");
+		expect(
+			format("%O", [new Set(Array.from({ length: 102 }, (_, item) => item))]),
+		).toMatch(/, 99, \.\.\. 2 more items \}$/);
+		// Map.prototype without a Map behind it: an object, as util.inspect writes it.
+		expect(format("%O", [Object.create(Map.prototype)])).toBe("Map {}");
+	});
+
+	it("lists symbol keys and writes keys as util.inspect does", () => {
+		expect(format("%o", [{ [Symbol("k")]: 1 }])).toBe("{ Symbol(k): 1 }");
+		expect(format("%O", [{ a: 1, [Symbol("k")]: 1, [Symbol()]: 2 }])).toBe(
+			"{ a: 1, Symbol(k): 1, Symbol(): 2 }",
+		);
+		expect(format("%O", [{ [Symbol("it's\n")]: 1 }])).toBe(
+			"{ Symbol(it\\'s\\n): 1 }",
+		);
+		const hidden = { a: 1 };
+		Object.defineProperty(hidden, Symbol("h"), { value: 1, enumerable: false });
+		expect(format("%O", [hidden])).toBe("{ a: 1 }");
+		expect(format("%O", [Object.assign([1, 2], { [Symbol("s")]: 3 })])).toBe(
+			"[ 1, 2, Symbol(s): 3 ]",
+		);
+		expect(
+			format("%O", [{ $a: 1, ["__proto__"]: 2, ok_1: "\x1b[0m\x85\ud800" }]),
+		).toBe("{ '$a': 1, ['__proto__']: 2, ok_1: '\\x1B[0m\\x85\\ud800' }");
+	});
+
 	it("bounds what a value writes, however its objects are shared", () => {
 		let node: object = { leaf: true };
 		for (let level = 0; level < 22; level++) node = { a: node, b: node };
@@ -306,6 +391,18 @@ describe("format", () => {
 		expect(format("%O", [Array.from({ length: 102 }, () => 0)])).toMatch(
 			/, 0, \.\.\. 2 more items \]$/,
 		);
+		let shared: unknown = new Map([["leaf", 1]]);
+		for (let level = 0; level < 22; level++)
+			shared = new Map([
+				["a", shared],
+				["b", new Set([shared])],
+			]);
+		for (const spec of ["%s", "%o", "%O", "%j"]) {
+			expect(format(spec, [shared]).length).toBeLessThan(12_000);
+		}
+		expect(
+			format("%O", [new Set(Array.from({ length: 1_000_000 }, (_, n) => n))]),
+		).toMatch(/, 99, \.\.\. 999900 more items \}$/);
 		expect(format("%O", [["x".repeat(10_005)]])).toMatch(
 			/x'\.\.\. 5 more characters \]$/,
 		);
