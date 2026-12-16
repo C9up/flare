@@ -156,6 +156,60 @@ describe("format", () => {
 		expect(format("%O", ["text"])).toBe("'text'");
 	});
 
+	it("writes built-in objects, classes and functions as util.format does", () => {
+		const rejected = Promise.reject(new Error("no"));
+		rejected.catch(() => {});
+		class Point {
+			readonly x = 1;
+		}
+		class Point3 extends Point {}
+		const written: Array<[unknown, string]> = [
+			[/a+b/gi, "/a+b/gi"],
+			[Object.assign(/x/, { at: 1 }), "/x/ { at: 1 }"],
+			[new Uint8Array([1, 2, 255]), "Uint8Array(3) [ 1, 2, 255 ]"],
+			[new Float64Array(0), "Float64Array(0) []"],
+			[new BigInt64Array([1n, -2n]), "BigInt64Array(2) [ 1n, -2n ]"],
+			[
+				Object.assign(new Number(3), { unit: "kg" }),
+				"[Number: 3] { unit: 'kg' }",
+			],
+			[new String("ab"), "[String: 'ab']"],
+			[new Boolean(false), "[Boolean: false]"],
+			[Object(Symbol("s")), "[Symbol: Symbol(s)]"],
+			[Object(5n), "[BigInt: 5n]"],
+			[new WeakMap(), "WeakMap { <items unknown> }"],
+			[new WeakSet(), "WeakSet { <items unknown> }"],
+			[
+				new Uint8Array([0, 15, 255]).buffer,
+				"ArrayBuffer { [Uint8Contents]: <00 0f ff>, [byteLength]: 3 }",
+			],
+			[
+				new ArrayBuffer(0),
+				"ArrayBuffer { [Uint8Contents]: <>, [byteLength]: 0 }",
+			],
+			[Point, "[class Point]"],
+			[Point3, "[class Point3 extends Point]"],
+			[class {}, "[class (anonymous)]"],
+			[class extends Point {}, "[class (anonymous) extends Point]"],
+			[() => {}, "[Function (anonymous)]"],
+			[() => {}, "[Function (anonymous)]"],
+			[async function load() {}, "[AsyncFunction: load]"],
+			[function* walk() {}, "[GeneratorFunction: walk]"],
+			[
+				{ re: /x/, list: new Int16Array(2), box: new Boolean(true) },
+				"{ re: /x/, list: Int16Array(2) [ 0, 0 ], box: [Boolean: true] }",
+			],
+			// A promise's state cannot be read without util.inspect's engine hook.
+			[rejected, "Promise { <unknown> }"],
+		];
+		for (const [value, text] of written)
+			expect(format("%O", [value])).toBe(text);
+		expect(format("%s", [/x/])).toBe("/x/");
+		expect(format("%O", [new RegExp("a".repeat(10_002))])).toMatch(
+			/a\.\.\. 4 more characters$/,
+		);
+	});
+
 	it("does not loop on a circular object", () => {
 		const loop: { self?: unknown } = {};
 		loop.self = loop;
@@ -258,7 +312,7 @@ describe("format", () => {
 			}
 			readonly kind = "nameless";
 		}
-		expect(format("x", [Nameless])).toBe("x [Function: (anonymous)]");
+		expect(format("x", [Nameless])).toBe("x [class (anonymous)]");
 		expect(format("%O", [new Nameless()])).toBe("{ kind: 'nameless' }");
 
 		const hostile = new Proxy(

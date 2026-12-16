@@ -256,7 +256,10 @@ const FUNCTION_SOURCE = Function.prototype.toString;
  * Whether a constructor is one of the engine's own. `util.format` checks the
  * name against the globals it saw at startup; the source text, which every
  * engine writes `[native code]` for its own functions, also holds for an
- * object from another realm.
+ * object from another realm. NAMED DEVIATION: `%TypedArray%`, whose
+ * `toString` the typed arrays inherit, is not a global, so `util.format`
+ * writes a typed array under `%s` with that `toString`, unbounded; flare
+ * keeps its bounds and writes it as `util.inspect` does.
  */
 function isNative(made: object): boolean {
 	const source: unknown = attempt(
@@ -314,59 +317,337 @@ function write(
 	budget: Budget,
 ): string {
 	if (typeof value === "string") return spend(budget, quote(value));
-	if (typeof value === "function") return spend(budget, functionText(value));
-	if (value === null || typeof value !== "object")
+	if (
+		value === null ||
+		(typeof value !== "object" && typeof value !== "function")
+	)
 		return spend(budget, primitive(value));
 	if (ancestors.includes(value)) return spend(budget, "[Circular]");
 	if (value instanceof Date) return spend(budget, dateText(value));
 	const name = className(value);
 	const tag = tagOf(value);
+	const place: Place = { depth, ancestors, budget };
+	if (typeof value === "function")
+		return withProperties(
+			value,
+			functionBase(value, name, tag),
+			ownKeys(value, false),
+			beyondDepth(name, tag, "Function"),
+			place,
+		);
 	if (value instanceof Error)
 		return writeError(value, name, tag, depth, ancestors, budget);
-	const array = Array.isArray(value);
-	const mapSize = array ? undefined : sizeOf(value, MAP_SIZE);
-	const setSize =
-		array || mapSize !== undefined ? undefined : sizeOf(value, SET_SIZE);
-	const kind = array
-		? "Array"
-		: mapSize !== undefined
-			? "Map"
-			: setSize !== undefined
-				? "Set"
-				: "Object";
-	const size = array ? value.length : (mapSize ?? setSize ?? 0);
-	const keys = ownKeys(value, array);
+	// util.inspect writes an object whose class is Object as a plain object
+	// before it asks what else it is; so does flare, which also spares a plain
+	// object the checks below.
+	const shape =
+		builtInShape(value) ?? (name === "Object" ? undefined : leading(value));
+	if (shape !== undefined && "base" in shape)
+		return withProperties(
+			value,
+			shape.base(name, tag),
+			shape.keys,
+			shape.beyond ? beyondDepth(name, tag, shape.kind) : shape.base(name, tag),
+			place,
+		);
+	const { kind, size, keys, items } = shape ?? {
+		kind: "Object",
+		size: undefined,
+		keys: ownKeys(value, false),
+		items: undefined,
+	};
 	const prefix =
 		(kind === "Object" || kind === "Array") && name === kind && tag === ""
 			? ""
-			: prefixOf(name, tag, kind, kind === "Object" ? "" : `(${size})`);
-	const [open, close] = array ? ["[", "]"] : ["{", "}"];
+			: prefixOf(name, tag, kind, size === undefined ? "" : `(${size})`);
+	const [open, close] = shape?.square ? ["[", "]"] : ["{", "}"];
 	// An empty object is written whole, however deep.
-	if (size === 0 && keys.length === 0)
+	if (keys.length === 0 && (shape === undefined || shape.size === 0))
 		return spend(budget, `${prefix}${open}${close}`);
 	if (depth < 0) return spend(budget, beyondDepth(name, tag, kind));
 	// The prefix, the brackets and their spaces.
 	budget.left -= prefix.length + 4;
 	ancestors.push(value);
 	const entries: string[] = [];
-	if (array) arrayEntries(value, entries, depth - 1, ancestors, budget);
-	else if (mapSize !== undefined)
-		collectionEntries(value, MAP_ENTRIES, mapSize, entries, {
-			depth: depth - 1,
-			ancestors,
-			budget,
-		});
-	else if (setSize !== undefined)
-		collectionEntries(value, SET_VALUES, setSize, entries, {
-			depth: depth - 1,
-			ancestors,
-			budget,
-		});
+	const inner: Place = { depth: depth - 1, ancestors, budget };
+	if (items !== undefined) items(entries, inner);
 	propertyEntries(value, keys, entries, depth - 1, ancestors, budget);
 	ancestors.pop();
 	return entries.length === 0
 		? `${prefix}${open}${close}`
 		: `${prefix}${open} ${entries.join(", ")} ${close}`;
+}
+
+/**
+ * What an object is when it holds entries of its own, as util.inspect sees
+ * it: the class it is named by when its prototype says nothing (`Map`,
+ * `Uint8Array`), the size written after that name, whether its entries are
+ * in square brackets, its keys, and what writes its entries.
+ */
+interface Shape {
+	kind: string;
+	size: number | undefined;
+	square: boolean;
+	keys: (string | symbol)[];
+	items: ((entries: string[], place: Place) => void) | undefined;
+}
+
+/**
+ * What util.inspect writes before an object's properties instead of
+ * entries: `/a+/g`, `[Number: 3]`. Its properties follow in braces. When
+ * `beyond` is false, the base is all that is written past the depth (a
+ * RegExp), else the object is named as any other (`[Number]`).
+ */
+interface Based {
+	kind: string;
+	base: (name: string, tag: string) => string;
+	keys: (string | symbol)[];
+	beyond: boolean;
+}
+
+/**
+ * The arrays, Maps, Sets and typed arrays, which util.inspect recognises
+ * whatever their class is named.
+ */
+function builtInShape(value: object): Shape | undefined {
+	if (Array.isArray(value))
+		return {
+			kind: "Array",
+			size: value.length,
+			square: true,
+			keys: ownKeys(value, true),
+			items: (entries, { depth, ancestors, budget }) =>
+				arrayEntries(value, entries, depth, ancestors, budget),
+		};
+	const mapSize = sizeOf(value, MAP_SIZE);
+	if (mapSize !== undefined)
+		return {
+			kind: "Map",
+			size: mapSize,
+			square: false,
+			keys: ownKeys(value, false),
+			items: (entries, place) =>
+				collectionEntries(value, MAP_ENTRIES, mapSize, entries, place),
+		};
+	const setSize = sizeOf(value, SET_SIZE);
+	if (setSize !== undefined)
+		return {
+			kind: "Set",
+			size: setSize,
+			square: false,
+			keys: ownKeys(value, false),
+			items: (entries, place) =>
+				collectionEntries(value, SET_VALUES, setSize, entries, place),
+		};
+	const typed = typedArrayName(value);
+	if (typed === undefined) return undefined;
+	const length: unknown =
+		TYPED_LENGTH === undefined
+			? 0
+			: attempt(() => Reflect.apply(TYPED_LENGTH, value, []), 0);
+	const size = typeof length === "number" ? length : 0;
+	return {
+		kind: typed,
+		size,
+		square: true,
+		keys: keysAfter(value, size),
+		items: (entries, { budget }) => typedEntries(value, size, entries, budget),
+	};
+}
+
+/**
+ * The objects util.inspect writes with a base or with entries it makes up:
+ * RegExps, ArrayBuffers, promises, weak collections and boxed primitives,
+ * told apart by the engine's own methods, which throw for anything else.
+ * NAMED DEVIATIONS: a DataView, a SharedArrayBuffer, an arguments object,
+ * a Map or Set iterator and a module namespace are written as plain
+ * objects.
+ */
+function leading(value: object): Shape | Based | undefined {
+	const source = regExpSource(value);
+	if (source !== undefined)
+		return {
+			kind: "RegExp",
+			base: (name, tag) => regExpText(value, source, name, tag),
+			keys: ownKeys(value, false),
+			beyond: false,
+		};
+	const bytes = byteLengthOf(value);
+	if (bytes !== undefined)
+		return {
+			kind: "ArrayBuffer",
+			size: undefined,
+			square: false,
+			keys: ownKeys(value, false),
+			items: (entries, { budget }) => {
+				entries.push(
+					spend(budget, `[Uint8Contents]: <${byteText(value, bytes)}>`),
+					spend(budget, `[byteLength]: ${primitive(bytes)}`),
+				);
+			},
+		};
+	if (value instanceof Promise)
+		return {
+			kind: "Promise",
+			size: undefined,
+			square: false,
+			keys: ownKeys(value, false),
+			// NAMED DEVIATION: util.inspect asks the engine for the state of the
+			// promise (`<pending>`, its value, `<rejected> reason`); JavaScript
+			// cannot read it without waiting, so flare says it does not know.
+			items: (entries, { budget }) => {
+				entries.push(spend(budget, "<unknown>"));
+			},
+		};
+	const weak = weakKind(value);
+	if (weak !== undefined)
+		return {
+			kind: weak,
+			size: undefined,
+			square: false,
+			keys: ownKeys(value, false),
+			// What util.inspect writes too, unless showHidden (`%o`) asks it to
+			// read the entries through the engine, which flare cannot.
+			items: (entries, { budget }) => {
+				entries.push(spend(budget, "<items unknown>"));
+			},
+		};
+	const box = boxed(value);
+	if (box === undefined) return undefined;
+	return {
+		kind: box.type,
+		base: (name, tag) => boxedText(box, name, tag),
+		keys:
+			box.type === "String" && typeof box.inner === "string"
+				? keysAfter(value, box.inner.length)
+				: ownKeys(value, false),
+		beyond: true,
+	};
+}
+
+const BYTE_LENGTH = Object.getOwnPropertyDescriptor(
+	ArrayBuffer.prototype,
+	"byteLength",
+)?.get;
+
+/**
+ * An ArrayBuffer's length, read through the engine's own getter, which
+ * throws for anything else: `undefined` when `value` is not one.
+ */
+function byteLengthOf(value: object): number | undefined {
+	return sizeOf(value, BYTE_LENGTH);
+}
+
+/**
+ * The first `ARRAY_ITEMS` bytes of a buffer in hex, as util.inspect writes
+ * them (`00 ff ... 3 more bytes`); `(detached)` when they cannot be read.
+ */
+function byteText(buffer: object, length: number): string {
+	const view: unknown = attempt(
+		() => Reflect.construct(Uint8Array, [buffer]),
+		undefined,
+	);
+	if (!(view instanceof Uint8Array)) return "(detached)";
+	const shown = Math.min(length, ARRAY_ITEMS);
+	const hex: string[] = [];
+	for (let index = 0; index < shown; index++)
+		hex.push((view[index] ?? 0).toString(16).padStart(2, "0"));
+	const more = length - shown;
+	return more > 0
+		? `${hex.join(" ")} ... ${more} more byte${more === 1 ? "" : "s"}`
+		: hex.join(" ");
+}
+
+const WEAK_MAP_HAS = WeakMap.prototype.has;
+const WEAK_SET_HAS = WeakSet.prototype.has;
+
+/**
+ * `WeakMap` or `WeakSet` when `value` is one, asked through the engine's
+ * own `has`, which throws for anything else and changes nothing.
+ */
+function weakKind(value: object): string | undefined {
+	if (
+		attempt<unknown>(
+			() => Reflect.apply(WEAK_MAP_HAS, value, [value]),
+			THREW,
+		) !== THREW
+	)
+		return "WeakMap";
+	if (
+		attempt<unknown>(
+			() => Reflect.apply(WEAK_SET_HAS, value, [value]),
+			THREW,
+		) !== THREW
+	)
+		return "WeakSet";
+	return undefined;
+}
+
+/** A boxed primitive: its type and the primitive it holds. */
+interface Box {
+	type: string;
+	inner: unknown;
+}
+
+/**
+ * The `valueOf` of each primitive's prototype, which throws for anything
+ * but its own boxed primitive. BigInt is missing from older engines.
+ */
+const UNBOX: readonly (readonly [string, (() => unknown) | undefined])[] = [
+	["Number", Number.prototype.valueOf],
+	["String", String.prototype.valueOf],
+	["Boolean", Boolean.prototype.valueOf],
+	[
+		"BigInt",
+		typeof BigInt === "function" ? BigInt.prototype.valueOf : undefined,
+	],
+	["Symbol", Symbol.prototype.valueOf],
+];
+
+/** The primitive `value` boxes (`new Number(3)`), or `undefined` when it boxes none. */
+function boxed(value: object): Box | undefined {
+	for (const [type, unbox] of UNBOX) {
+		if (unbox === undefined) continue;
+		const inner: unknown = attempt<unknown>(
+			() => Reflect.apply(unbox, value, []),
+			THREW,
+		);
+		if (inner !== THREW) return { type, inner };
+	}
+	return undefined;
+}
+
+/** `[Number: 3]`, `[String (MyString): 'a']`, as util.inspect writes a boxed primitive. */
+function boxedText({ type, inner }: Box, name: string, tag: string): string {
+	const made =
+		type === name ? "" : name === "" ? " (null prototype)" : ` (${name})`;
+	const shown = typeof inner === "string" ? quote(inner) : primitive(inner);
+	const tagged = tag !== "" && tag !== name ? ` [${tag}]` : "";
+	return `[${type}${made}: ${shown}]${tagged}`;
+}
+
+/**
+ * `base`, then the object's properties in braces, as util.inspect writes a
+ * function, a RegExp, a boxed primitive or an error; past the depth,
+ * `beyond`.
+ */
+function withProperties(
+	object: object,
+	base: string,
+	keys: readonly (string | symbol)[],
+	beyond: string,
+	{ depth, ancestors, budget }: Place,
+): string {
+	spend(budget, base);
+	if (keys.length === 0) return base;
+	if (depth < 0) return spend(budget, beyond);
+	// The braces and their spaces.
+	budget.left -= 4;
+	ancestors.push(object);
+	const entries: string[] = [];
+	propertyEntries(object, keys, entries, depth - 1, ancestors, budget);
+	ancestors.pop();
+	return entries.length === 0 ? base : `${base} { ${entries.join(", ")} }`;
 }
 
 /** What `util.inspect` writes for an object it does not go into: `[Map]`. */
@@ -399,7 +680,7 @@ function prefixOf(name: string, tag: string, kind: string, size = ""): string {
  * The object's `Symbol.toStringTag` when it is a string that is not an own
  * enumerable property, as `util.inspect` reads it. NAMED DEVIATION: a tag
  * held by a getter is left out, where `util.inspect` calls it; flare calls
- * no accessor.
+ * no accessor but the engine's own one of typed arrays.
  */
 function tagOf(value: object): string {
 	let holder: object | null = value;
@@ -410,12 +691,134 @@ function tagOf(value: object): string {
 		);
 		if (descriptor !== undefined) {
 			if (holder === value && descriptor.enumerable) return "";
-			const tag: unknown = descriptor.value;
+			const tag: unknown =
+				descriptor.get !== undefined && descriptor.get === TYPED_TAG
+					? typedArrayName(value)
+					: descriptor.value;
 			return typeof tag === "string" ? tag : "";
 		}
 		holder = Object.getPrototypeOf(holder);
 	}
 	return "";
+}
+
+/** `%TypedArray%.prototype`, which every typed array class inherits. */
+const TYPED_PROTOTYPE: object | null = Object.getPrototypeOf(
+	Uint8Array.prototype,
+);
+const TYPED_TAG =
+	TYPED_PROTOTYPE === null
+		? undefined
+		: Object.getOwnPropertyDescriptor(TYPED_PROTOTYPE, Symbol.toStringTag)?.get;
+const TYPED_LENGTH =
+	TYPED_PROTOTYPE === null
+		? undefined
+		: Object.getOwnPropertyDescriptor(TYPED_PROTOTYPE, "length")?.get;
+
+/**
+ * The class of a typed array (`Uint8Array`), read through the engine's own
+ * tag getter, which answers `undefined` for anything else, a proxy included.
+ */
+function typedArrayName(value: object): string | undefined {
+	if (TYPED_TAG === undefined) return undefined;
+	const name: unknown = attempt(
+		() => Reflect.apply(TYPED_TAG, value, []),
+		undefined,
+	);
+	return typeof name === "string" ? name : undefined;
+}
+
+/** The items of a typed array, numbers or BigInts, the first `ARRAY_ITEMS` of them. */
+function typedEntries(
+	array: object,
+	length: number,
+	entries: string[],
+	budget: Budget,
+): void {
+	const shown = Math.min(length, ARRAY_ITEMS);
+	for (let index = 0; index < shown; index++) {
+		if (spent(entries, budget)) return;
+		// The comma and space before the item.
+		budget.left -= 2;
+		entries.push(spend(budget, primitive(Reflect.get(array, index))));
+	}
+	moreItems(entries, length - shown);
+}
+
+/**
+ * How many indices flare walks past to find the other keys of a typed
+ * array or a boxed string, which list every index first.
+ */
+const INDEX_WALK = 10000;
+
+/**
+ * The own enumerable keys of an object after its `count` indices, as
+ * util.inspect lists them for a typed array or a boxed string. NAMED
+ * DEVIATION: past `INDEX_WALK` indices, only its symbols, as for an array.
+ */
+function keysAfter(object: object, count: number): (string | symbol)[] {
+	if (count > INDEX_WALK) return ownKeys(object, true);
+	const keys = ownKeys(object, false);
+	keys.splice(0, count);
+	return keys;
+}
+
+const REGEXP_SOURCE = Object.getOwnPropertyDescriptor(
+	RegExp.prototype,
+	"source",
+)?.get;
+const REGEXP_TO_STRING = RegExp.prototype.toString;
+
+/**
+ * A RegExp's source, read through the engine's own getter, which throws
+ * for anything else and answers `(?:)` for `RegExp.prototype`, which is
+ * not one.
+ */
+function regExpSource(value: object): string | undefined {
+	if (REGEXP_SOURCE === undefined || value === RegExp.prototype)
+		return undefined;
+	const source: unknown = attempt(
+		() => Reflect.apply(REGEXP_SOURCE, value, []),
+		undefined,
+	);
+	return typeof source === "string" ? source : undefined;
+}
+
+/**
+ * `/a+/g`, preceded by the class when it is not RegExp (`MyRe /a+/g`), as
+ * util.inspect writes it from `RegExp.prototype.toString`; `/source/` when
+ * that throws.
+ */
+function regExpText(
+	value: object,
+	source: string,
+	name: string,
+	tag: string,
+): string {
+	const text: unknown = attempt(
+		() =>
+			Reflect.apply(
+				REGEXP_TO_STRING,
+				// Without a prototype, its flags can only be read from a copy.
+				name === "" ? Reflect.construct(RegExp, [value]) : value,
+				[],
+			),
+		`/${source}/`,
+	);
+	const prefix = prefixOf(name, tag, "RegExp");
+	const written = cut(String(text));
+	return prefix === "RegExp " ? written : `${prefix}${written}`;
+}
+
+/**
+ * A text cut after `STRING_CHARS`, as a string is. NAMED DEVIATION:
+ * `util.inspect` writes a regular expression whole, whatever its length.
+ */
+function cut(text: string): string {
+	const more = text.length - STRING_CHARS;
+	return more > 0
+		? `${text.slice(0, STRING_CHARS)}... ${more} more character${more > 1 ? "s" : ""}`
+		: text;
 }
 
 const MAP_SIZE = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
@@ -502,16 +905,13 @@ function writeError(
 	budget: Budget,
 ): string {
 	const keys = ownKeys(error, false);
-	const base = spend(budget, errorText(error, name, tag, keys));
-	if (keys.length === 0) return base;
-	if (depth < 0) return spend(budget, beyondDepth(name, tag, "Error"));
-	// The braces and their spaces.
-	budget.left -= 4;
-	ancestors.push(error);
-	const entries: string[] = [];
-	propertyEntries(error, keys, entries, depth - 1, ancestors, budget);
-	ancestors.pop();
-	return entries.length === 0 ? base : `${base} { ${entries.join(", ")} }`;
+	return withProperties(
+		error,
+		errorText(error, name, tag, keys),
+		keys,
+		beyondDepth(name, tag, "Error"),
+		{ depth, ancestors, budget },
+	);
 }
 
 /** What `attempt` returns when a read threw. */
@@ -756,9 +1156,71 @@ function escapeText(text: string, single: boolean): string {
 	);
 }
 
-function functionText(value: { readonly name: string }): string {
-	const name: unknown = attempt(() => value.name, "");
-	return `[Function: ${typeof name === "string" && name !== "" ? name : "(anonymous)"}]`;
+/**
+ * A function as util.inspect writes it: `[Function: f]`, `[Function
+ * (anonymous)]`, `[AsyncFunction: f]`, `[class A extends B]`. NAMED
+ * DEVIATIONS: a class is told from its source text, as util.inspect does;
+ * an engine that keeps no source (Hermes) makes it `[Function: A]`. Async
+ * and generator functions are told by their class's name, where
+ * util.inspect asks the engine.
+ */
+function functionBase(fn: object, made: string, tag: string): string {
+	const source: unknown = attempt(
+		() => Reflect.apply(FUNCTION_SOURCE, fn, []),
+		"",
+	);
+	if (typeof source === "string" && isClassSource(source))
+		return classBase(fn, made, tag);
+	const type = FUNCTION_TYPES.includes(made) ? made : "Function";
+	const name: unknown = attempt<unknown>(() => Reflect.get(fn, "name"), "");
+	const nameText =
+		name === ""
+			? " (anonymous)"
+			: `: ${typeof name === "string" ? name : write(name, 0, [], { left: STRING_CHARS })}`;
+	const nameless = made === "" ? " (null prototype)" : "";
+	const other = made !== type && made !== "" ? ` ${made}` : "";
+	const tagged = tag !== "" && made !== tag ? ` [${tag}]` : "";
+	return `[${type}${nameless}${nameText}]${other}${tagged}`;
+}
+
+/** The classes util.inspect names a function after. */
+const FUNCTION_TYPES: readonly string[] = [
+	"Function",
+	"AsyncFunction",
+	"GeneratorFunction",
+	"AsyncGeneratorFunction",
+];
+
+/** util.inspect's test of a function's source for a class, with its regular expressions. */
+function isClassSource(source: string): boolean {
+	if (!source.startsWith("class") || !source.endsWith("}")) return false;
+	const slice = source.slice(5, -1);
+	const bracket = slice.indexOf("{");
+	if (bracket === -1) return false;
+	if (!slice.slice(0, bracket).includes("(")) return true;
+	// util.inspect replaces each comment with the text "undefined".
+	return (
+		/^(\s+[^(]*?)\s*{/.exec(
+			slice.replace(/(\/\/.*?\n)|(\/\*(.|\n)*?\*\/)/g, "undefined"),
+		) !== null
+	);
+}
+
+/** `[class A extends B]`, as util.inspect writes a class. */
+function classBase(fn: object, made: string, tag: string): string {
+	const own: unknown = hasOwn(fn, "name")
+		? attempt<unknown>(() => Reflect.get(fn, "name"), "")
+		: "";
+	let base = `class ${own ? String(own) : "(anonymous)"}`;
+	if (made !== "Function" && made !== "") base += ` [${made}]`;
+	if (tag !== "" && made !== tag) base += ` [${tag}]`;
+	if (made === "") return `[${base} extends [null prototype]]`;
+	const parent: unknown = Object.getPrototypeOf(fn);
+	const superName: unknown =
+		parent === null
+			? ""
+			: attempt<unknown>(() => Reflect.get(Object(parent), "name"), "");
+	return superName ? `[${base} extends ${String(superName)}]` : `[${base}]`;
 }
 
 function dateText(date: Date): string {
@@ -766,20 +1228,28 @@ function dateText(date: Date): string {
 }
 
 /**
- * The name of the class that made an object, read from its prototype's own
- * `constructor` (no getter called): `Object` for a plain object, `""` for a
- * null prototype.
+ * The name of the class that made an object, read as util.inspect reads it
+ * from the first prototype up the chain whose own `constructor` (no getter
+ * called) is a named function: `Object` for a plain object, `Function` for
+ * a class, `""` for a null prototype. NAMED DEVIATION: when no prototype
+ * up the chain names a class, util.inspect writes `Object <prototype>`;
+ * flare writes `Object`.
  */
 function className(value: object): string {
-	const prototype: object | null = Object.getPrototypeOf(value);
+	let prototype: object | null = Object.getPrototypeOf(value);
 	if (prototype === null) return "";
-	const made: unknown = Object.getOwnPropertyDescriptor(
-		prototype,
-		"constructor",
-	)?.value;
-	if (typeof made !== "function") return "Object";
-	const name: unknown = attempt(() => made.name, "");
-	return typeof name === "string" && name !== "" ? name : "Object";
+	while (prototype !== null) {
+		const made: unknown = Object.getOwnPropertyDescriptor(
+			prototype,
+			"constructor",
+		)?.value;
+		if (typeof made === "function") {
+			const name: unknown = attempt(() => made.name, "");
+			if (typeof name === "string" && name !== "") return name;
+		}
+		prototype = Object.getPrototypeOf(prototype);
+	}
+	return "Object";
 }
 
 /**
