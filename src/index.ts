@@ -137,9 +137,28 @@ export function createError<T extends unknown[] = never>(
 }
 
 /**
+ * How deep `%s`, `%O` and `%o` (and a value left over) write an object:
+ * `util.inspect`'s depths for each. Deeper objects are written `[Object]`.
+ */
+const DEPTH = { s: 0, O: 2, o: 4 } as const;
+/** Items of an array written before `... N more items`, as `util.inspect`'s `maxArrayLength`. */
+const ARRAY_ITEMS = 100;
+/** Characters of a string inside a value written before `... N more characters`, as `maxStringLength`. */
+const STRING_CHARS = 10000;
+/**
+ * Characters one value may write before the rest of it is cut to `...`.
+ * `util.inspect` has no such bound; flare adds it, and puts one on `%j`, so
+ * that a value whose objects are shared along many paths costs a message of
+ * bounded size, not one that doubles with each level.
+ */
+const VALUE_CHARS = 10000;
+
+/**
  * Fills `%` placeholders the way Node.js `util.format` does, without
  * depending on Node.js. A placeholder with no value left stays as written;
- * values left over are appended, separated by spaces.
+ * values left over are appended, separated by spaces. Objects are written
+ * as `util.inspect` writes them, within its depth and length bounds, on one
+ * line; `%o` does not show the hidden properties `util.inspect` adds for it.
  */
 export function format(template: string, args: readonly unknown[]): string {
 	let next = 0;
@@ -162,13 +181,17 @@ export function format(template: string, args: readonly unknown[]): string {
 				return safeJson(value);
 			case "c":
 				return "";
+			case "o":
+				return inspect(value, DEPTH.o);
 			default:
-				return inspect(value);
+				return inspect(value, DEPTH.O);
 		}
 	});
 	const rest = args
 		.slice(next)
-		.map((value) => (typeof value === "string" ? value : inspect(value)));
+		.map((value) =>
+			typeof value === "string" ? value : inspect(value, DEPTH.O),
+		);
 	return rest.length === 0 ? out : [out, ...rest].join(" ");
 }
 
@@ -176,7 +199,7 @@ function formatString(value: unknown): string {
 	if (typeof value === "bigint") return `${value}n`;
 	if (typeof value === "symbol") return value.toString();
 	if (value !== null && typeof value === "object" && !(value instanceof Error))
-		return inspect(value);
+		return inspect(value, DEPTH.s);
 	return String(value);
 }
 
@@ -186,28 +209,234 @@ function formatNumber(value: unknown): string {
 	return String(Number(value));
 }
 
-function inspect(value: unknown): string {
-	if (typeof value === "string") return `'${value}'`;
-	if (typeof value === "bigint") return `${value}n`;
-	if (typeof value === "function")
-		return `[Function: ${value.name || "(anonymous)"}]`;
-	if (typeof value === "symbol" || value === undefined) return String(value);
-	if (value instanceof Error)
-		return value.stack ?? `${value.name}: ${value.message}`;
-	return safeJson(value);
+/** What a value may still write, in characters. */
+interface Budget {
+	left: number;
 }
 
+function inspect(value: unknown, depth: number): string {
+	return write(value, depth, [], { left: VALUE_CHARS });
+}
+
+/** `text`, its length taken from the budget. */
+function spend(budget: Budget, text: string): string {
+	budget.left -= text.length;
+	return text;
+}
+
+/**
+ * One value as `util.inspect` writes it. `ancestors` holds the objects from
+ * the root down to this one: only one of them is a cycle.
+ */
+function write(
+	value: unknown,
+	depth: number,
+	ancestors: object[],
+	budget: Budget,
+): string {
+	if (typeof value === "string") return spend(budget, quote(value));
+	if (typeof value === "function") return spend(budget, functionText(value));
+	if (value === null || typeof value !== "object")
+		return spend(budget, primitive(value));
+	if (ancestors.includes(value)) return spend(budget, "[Circular]");
+	if (value instanceof Error) return spend(budget, errorText(value));
+	if (value instanceof Date) return spend(budget, dateText(value));
+	const array = Array.isArray(value);
+	const name = array ? "Array" : className(value);
+	if (depth < 0)
+		return spend(
+			budget,
+			name === "" ? "[Object: null prototype]" : `[${name}]`,
+		);
+	// The brackets and their spaces.
+	budget.left -= 4;
+	ancestors.push(value);
+	const entries = array
+		? arrayEntries(value, depth - 1, ancestors, budget)
+		: objectEntries(value, depth - 1, ancestors, budget);
+	ancestors.pop();
+	const [open, close] = array ? ["[", "]"] : ["{", "}"];
+	const body =
+		entries.length === 0
+			? `${open}${close}`
+			: `${open} ${entries.join(", ")} ${close}`;
+	if (name === "Object" || name === "Array") return body;
+	return name === "" ? `[Object: null prototype] ${body}` : `${name} ${body}`;
+}
+
+function arrayEntries(
+	array: readonly unknown[],
+	depth: number,
+	ancestors: object[],
+	budget: Budget,
+): string[] {
+	const entries: string[] = [];
+	const shown = Math.min(array.length, ARRAY_ITEMS);
+	for (let index = 0; index < shown; index++) {
+		if (budget.left <= 0) return [...entries, "..."];
+		// The comma and space before the item.
+		budget.left -= 2;
+		const descriptor = Object.getOwnPropertyDescriptor(array, String(index));
+		entries.push(
+			descriptor === undefined
+				? spend(budget, "<1 empty item>")
+				: property(descriptor, depth, ancestors, budget),
+		);
+	}
+	const more = array.length - shown;
+	if (more > 0) entries.push(`... ${more} more item${more === 1 ? "" : "s"}`);
+	return entries;
+}
+
+function objectEntries(
+	object: object,
+	depth: number,
+	ancestors: object[],
+	budget: Budget,
+): string[] {
+	const entries: string[] = [];
+	for (const key of Object.keys(object)) {
+		if (budget.left <= 0) return [...entries, "..."];
+		const descriptor = Object.getOwnPropertyDescriptor(object, key);
+		if (descriptor === undefined) continue;
+		// The colon after the key, the comma before the entry.
+		budget.left -= 4;
+		const label = spend(
+			budget,
+			/^[A-Za-z_$][\w$]*$/.test(key) ? key : quote(key),
+		);
+		entries.push(`${label}: ${property(descriptor, depth, ancestors, budget)}`);
+	}
+	return entries;
+}
+
+/** A property's value; an accessor is named, not called, as `util.inspect` does. */
+function property(
+	descriptor: PropertyDescriptor,
+	depth: number,
+	ancestors: object[],
+	budget: Budget,
+): string {
+	if ("value" in descriptor)
+		return write(descriptor.value, depth, ancestors, budget);
+	const kind =
+		descriptor.get && descriptor.set
+			? "Getter/Setter"
+			: descriptor.get
+				? "Getter"
+				: "Setter";
+	return spend(budget, `[${kind}]`);
+}
+
+function primitive(value: unknown): string {
+	if (typeof value === "bigint") return `${value}n`;
+	if (Object.is(value, -0)) return "-0";
+	return String(value);
+}
+
+const ESCAPES: Readonly<Record<string, string>> = {
+	"\n": "\\n",
+	"\t": "\\t",
+	"\r": "\\r",
+	"\b": "\\b",
+	"\f": "\\f",
+	"\v": "\\v",
+};
+
+/** A string quoted as `util.inspect` quotes it, cut after `STRING_CHARS`. */
+function quote(text: string): string {
+	const shown = text.length > STRING_CHARS ? text.slice(0, STRING_CHARS) : text;
+	const mark = !shown.includes("'")
+		? "'"
+		: !shown.includes('"')
+			? '"'
+			: !shown.includes("`")
+				? "`"
+				: "'";
+	const escaped = shown.replace(
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this escapes
+		/[\\'"`\x00-\x1f\x7f]/g,
+		(char) => {
+			if (char === mark || char === "\\") return `\\${char}`;
+			if (char === "'" || char === '"' || char === "`") return char;
+			return (
+				ESCAPES[char] ??
+				`\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`
+			);
+		},
+	);
+	const more = text.length - shown.length;
+	return more > 0
+		? `${mark}${escaped}${mark}... ${more} more character${more === 1 ? "" : "s"}`
+		: `${mark}${escaped}${mark}`;
+}
+
+function functionText(value: { readonly name: string }): string {
+	return `[Function: ${value.name || "(anonymous)"}]`;
+}
+
+function errorText(error: Error): string {
+	return error.stack ?? `[${error.name}: ${error.message}]`;
+}
+
+function dateText(date: Date): string {
+	return Number.isNaN(date.getTime()) ? "Invalid Date" : date.toISOString();
+}
+
+/**
+ * The name of the class that made an object, read from its prototype's own
+ * `constructor` (no getter called): `Object` for a plain object, `""` for a
+ * null prototype.
+ */
+function className(value: object): string {
+	const prototype: object | null = Object.getPrototypeOf(value);
+	if (prototype === null) return "";
+	const made: unknown = Object.getOwnPropertyDescriptor(
+		prototype,
+		"constructor",
+	)?.value;
+	if (typeof made !== "function") return "Object";
+	return typeof made.name === "string" && made.name !== ""
+		? made.name
+		: "Object";
+}
+
+/**
+ * `JSON.stringify`, as `%j` is in `util.format`, but with no throw: a cycle
+ * is written `[Circular]`, a BigInt `5n`, and once `VALUE_CHARS` are
+ * written the rest of each open object or array is cut to one `"..."`.
+ */
 function safeJson(value: unknown): string {
 	// The objects from the root down to the one being written. Only one of
 	// them is a cycle: an object met again on a sibling branch is written
 	// again, as `JSON.stringify` and `node:util.format` do.
 	const ancestors: object[] = [];
+	// The objects and arrays already cut: the rest of their entries is dropped.
+	const cut: unknown[] = [];
+	let left = VALUE_CHARS;
+	const spendJson = (text: string): string => {
+		left -= text.length + 2;
+		return text;
+	};
 	try {
 		const json = JSON.stringify(
 			value,
-			function (this: unknown, _key, inner: unknown) {
-				if (typeof inner === "bigint") return `${inner}n`;
-				if (inner === null || typeof inner !== "object") return inner;
+			function (this: unknown, key, inner: unknown) {
+				if (left <= 0) {
+					if (cut.includes(this)) return undefined;
+					cut.push(this);
+					return "...";
+				}
+				// What the entry writes, near enough: its key quoted, a colon
+				// and a comma, then its value.
+				left -= key.length + 4;
+				if (typeof inner === "bigint") return spendJson(`${inner}n`);
+				if (typeof inner === "string") return spendJson(inner);
+				if (inner === null || typeof inner !== "object") {
+					left -= String(inner).length;
+					return inner;
+				}
+				left -= 2;
 				// `this` holds `inner`: whatever was entered after it is done.
 				while (ancestors.length > 0 && ancestors.at(-1) !== this)
 					ancestors.pop();

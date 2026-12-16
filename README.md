@@ -36,6 +36,8 @@ throw new E_RESOURCE_NOT_FOUND([42])
 throw new E_RESOURCE_NOT_FOUND([42], { cause: error })
 ```
 
+Placeholders are filled as Node.js `util.format` fills them, without depending on Node.js. An object is written the way `util.inspect` writes it, on one line and within its bounds: `%s` goes one level in (`{ id: 1, profile: [Object] }`), `%O` and a value left over three, `%o` five; an array shows 100 items and a string 10,000 characters. One value never writes more than about 10,000 characters, `%j` included: the rest is cut to `...`.
+
 When an error needs to carry data, extend `Exception` and set its metadata as static properties:
 
 ```ts

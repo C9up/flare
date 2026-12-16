@@ -149,7 +149,7 @@ describe("format", () => {
 	});
 
 	it("writes objects, bigints, symbols and functions readably", () => {
-		expect(format("%s", [{ a: 1 }])).toBe('{"a":1}');
+		expect(format("%s", [{ a: 1 }])).toBe("{ a: 1 }");
 		expect(format("%d %s", [10n, 5n])).toBe("10n 5n");
 		expect(format("%s", [Symbol("x")])).toBe("Symbol(x)");
 		expect(format("%o", [function named() {}])).toBe("[Function: named]");
@@ -182,5 +182,73 @@ describe("format", () => {
 
 	it("drops %c, which only styles a browser console", () => {
 		expect(format("%cbold", ["color: red"])).toBe("bold");
+	});
+
+	it("writes an object as util.inspect does, to its depth", () => {
+		const user = {
+			id: 1,
+			profile: { email: "a@b", passwordHash: "$argon2id$secret" },
+		};
+		// %s goes one level in, as util.format does: nested fields stay out.
+		expect(format("Invalid user %s", [user])).toBe(
+			"Invalid user { id: 1, profile: [Object] }",
+		);
+		const nested = { a: { b: { c: { d: { e: { f: 1 } } } } } };
+		expect(format("%O", [nested])).toBe("{ a: { b: { c: [Object] } } }");
+		expect(format("%o", [nested])).toBe(
+			"{ a: { b: { c: { d: { e: [Object] } } } } }",
+		);
+		expect(format("x", [nested])).toBe("x { a: { b: { c: [Object] } } }");
+		expect(format("%s", [[1, [2, [3]]]])).toBe("[ 1, [Array] ]");
+		class Point {
+			x = 1;
+		}
+		expect(format("%O", [{ point: new Point(), at: new Date(0) }])).toBe(
+			"{ point: Point { x: 1 }, at: 1970-01-01T00:00:00.000Z }",
+		);
+		expect(
+			format("%O", [
+				{ "a-b": "it's\nhere", n: null, u: undefined, z: -0, big: 5n },
+			]),
+		).toBe(`{ 'a-b': "it's\\nhere", n: null, u: undefined, z: -0, big: 5n }`);
+		const withGetter = {
+			get secret(): string {
+				throw new Error("never read");
+			},
+		};
+		expect(format("%O", [withGetter])).toBe("{ secret: [Getter] }");
+		const loop: { self?: unknown } = {};
+		loop.self = loop;
+		expect(format("%O", [loop])).toBe("{ self: [Circular] }");
+	});
+
+	it("bounds what a value writes, however its objects are shared", () => {
+		let node: object = { leaf: true };
+		for (let level = 0; level < 22; level++) node = { a: node, b: node };
+		// 23 objects, 4 million paths: the message stays small.
+		expect(format("%s", [node])).toBe("{ a: [Object], b: [Object] }");
+		for (const spec of ["%o", "%O", "%j"]) {
+			expect(format(spec, [node]).length).toBeLessThan(12_000);
+		}
+		expect(format("x", [node]).length).toBeLessThan(12_000);
+		const E_CONFIG = createError("Invalid config: %j", "E_CONFIG", 400);
+		expect(new E_CONFIG([node]).message.length).toBeLessThan(12_000);
+		expect(format("%j", [node])).toMatch(/"\.\.\."/);
+		// 30 keys sharing one object of 30 keys, sharing one of 30: 27,000
+		// entries within %O's depth, cut once the budget is spent.
+		const fan = (inner: unknown) =>
+			Object.fromEntries(
+				Array.from({ length: 30 }, (_, key) => [`key${key}`, inner]),
+			);
+		const wide = format("%O", [fan(fan(fan("leaf")))]);
+		expect(wide.length).toBeLessThan(12_000);
+		expect(wide).toMatch(/\.\.\. \}, \.\.\. \}$/);
+
+		expect(format("%O", [Array.from({ length: 102 }, () => 0)])).toMatch(
+			/, 0, \.\.\. 2 more items \]$/,
+		);
+		expect(format("%O", [["x".repeat(10_005)]])).toMatch(
+			/x'\.\.\. 5 more characters \]$/,
+		);
 	});
 });
