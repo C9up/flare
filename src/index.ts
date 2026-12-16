@@ -159,6 +159,10 @@ const VALUE_CHARS = 10000;
  * values left over are appended, separated by spaces. Objects are written
  * as `util.inspect` writes them, within its depth and length bounds, on one
  * line; `%o` does not show the hidden properties `util.inspect` adds for it.
+ *
+ * It never throws: an error is being built, and a value that throws when
+ * read (a `valueOf`, a `stack` getter, a proxy) must not replace it with
+ * another. A value that cannot be read at all is written `[Unserializable]`.
  */
 export function format(template: string, args: readonly unknown[]): string {
 	let next = 0;
@@ -166,47 +170,72 @@ export function format(template: string, args: readonly unknown[]): string {
 		if (type === "%") return "%";
 		if (next >= args.length) return match;
 		const value = args[next++];
-		switch (type) {
-			case "s":
-				return formatString(value);
-			case "d":
-				return formatNumber(value);
-			case "i":
-				return typeof value === "bigint"
-					? `${value}n`
-					: String(Number.parseInt(String(value), 10));
-			case "f":
-				return String(Number.parseFloat(String(value)));
-			case "j":
-				return safeJson(value);
-			case "c":
-				return "";
-			case "o":
-				return inspect(value, DEPTH.o);
-			default:
-				return inspect(value, DEPTH.O);
-		}
+		return attempt(() => fill(type, value), "[Unserializable]");
 	});
 	const rest = args
 		.slice(next)
 		.map((value) =>
-			typeof value === "string" ? value : inspect(value, DEPTH.O),
+			typeof value === "string"
+				? value
+				: attempt(() => inspect(value, DEPTH.O), "[Unserializable]"),
 		);
 	return rest.length === 0 ? out : [out, ...rest].join(" ");
+}
+
+/** What `read` returns, or `fallback` when it throws. */
+function attempt<T>(read: () => T, fallback: T): T {
+	try {
+		return read();
+	} catch {
+		return fallback;
+	}
+}
+
+/** One placeholder filled with its value. */
+function fill(type: string, value: unknown): string {
+	switch (type) {
+		case "s":
+			return formatString(value);
+		case "d":
+			return formatNumber(value, Number);
+		case "i":
+			return formatNumber(value, (text) => Number.parseInt(String(text), 10));
+		case "f":
+			return formatNumber(value, (text) => Number.parseFloat(String(text)));
+		case "j":
+			return safeJson(value);
+		case "c":
+			return "";
+		case "o":
+			return inspect(value, DEPTH.o);
+		default:
+			return inspect(value, DEPTH.O);
+	}
 }
 
 function formatString(value: unknown): string {
 	if (typeof value === "bigint") return `${value}n`;
 	if (typeof value === "symbol") return value.toString();
-	if (value !== null && typeof value === "object" && !(value instanceof Error))
+	if (value instanceof Error)
+		return attempt(() => String(value), undefined) ?? errorText(value);
+	if (value !== null && typeof value === "object")
 		return inspect(value, DEPTH.s);
 	return String(value);
 }
 
-function formatNumber(value: unknown): string {
+/**
+ * `%d`, `%i` and `%f`: `NaN` when the value cannot be made a number, its
+ * `valueOf` or `toString` throwing included. Deliberate deviation from
+ * `util.format`, which lets that throw: here it would replace the error
+ * being built.
+ */
+function formatNumber(
+	value: unknown,
+	toNumber: (value: unknown) => number,
+): string {
 	if (typeof value === "bigint") return `${value}n`;
 	if (typeof value === "symbol") return "NaN";
-	return String(Number(value));
+	return attempt(() => String(toNumber(value)), "NaN");
 }
 
 /** What a value may still write, in characters. */
@@ -372,11 +401,17 @@ function quote(text: string): string {
 }
 
 function functionText(value: { readonly name: string }): string {
-	return `[Function: ${value.name || "(anonymous)"}]`;
+	const name: unknown = attempt(() => value.name, "");
+	return `[Function: ${typeof name === "string" && name !== "" ? name : "(anonymous)"}]`;
 }
 
+/** An error's stack, or `[name: message]` when it has none that can be read. */
 function errorText(error: Error): string {
-	return error.stack ?? `[${error.name}: ${error.message}]`;
+	const stack: unknown = attempt(() => error.stack, undefined);
+	if (typeof stack === "string") return stack;
+	const name = attempt(() => String(error.name), "Error");
+	const message = attempt(() => String(error.message), "");
+	return `[${name}: ${message}]`;
 }
 
 function dateText(date: Date): string {
@@ -396,9 +431,8 @@ function className(value: object): string {
 		"constructor",
 	)?.value;
 	if (typeof made !== "function") return "Object";
-	return typeof made.name === "string" && made.name !== ""
-		? made.name
-		: "Object";
+	const name: unknown = attempt(() => made.name, "");
+	return typeof name === "string" && name !== "" ? name : "Object";
 }
 
 /**

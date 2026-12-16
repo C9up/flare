@@ -222,6 +222,65 @@ describe("format", () => {
 		expect(format("%O", [loop])).toBe("{ self: [Circular] }");
 	});
 
+	it("never throws, whatever a value does when read", () => {
+		const evil = {
+			valueOf(): number {
+				throw new Error("valueOf");
+			},
+			toString(): string {
+				throw new Error("toString");
+			},
+		};
+		// util.format throws here; flare writes NaN rather than replace the
+		// error being built.
+		expect(format("%d %i %f", [evil, evil, evil])).toBe("NaN NaN NaN");
+		expect(format("%s", [evil])).toBe(
+			"{ valueOf: [Function: valueOf], toString: [Function: toString] }",
+		);
+		expect(format("%j", [evil])).toBe("{}");
+
+		const badStack = new Error("lost");
+		Object.defineProperty(badStack, "stack", {
+			get(): string {
+				throw new Error("stack");
+			},
+		});
+		expect(format("%o", [badStack])).toBe("[Error: lost]");
+		const badToString = new Error("lost");
+		badToString.toString = () => {
+			throw new Error("toString");
+		};
+		expect(format("%s", [badToString])).toMatch(/^Error: lost\n/);
+
+		class Nameless {
+			static get name(): string {
+				throw new Error("name");
+			}
+			readonly kind = "nameless";
+		}
+		expect(format("x", [Nameless])).toBe("x [Function: (anonymous)]");
+		expect(format("%O", [new Nameless()])).toBe("{ kind: 'nameless' }");
+
+		const hostile = new Proxy(
+			{},
+			{
+				ownKeys(): never {
+					throw new Error("ownKeys");
+				},
+			},
+		);
+		expect(format("%O and %s", [hostile, "more"])).toBe(
+			"[Unserializable] and more",
+		);
+		expect(format("x", [hostile])).toBe("x [Unserializable]");
+
+		const E_BAD = createError<[unknown]>("bad %d", "E_BAD", 400);
+		const error = new E_BAD([evil]);
+		expect(error).toBeInstanceOf(E_BAD);
+		expect(error.message).toBe("bad NaN");
+		expect(error.status).toBe(400);
+	});
+
 	it("bounds what a value writes, however its objects are shared", () => {
 		let node: object = { leaf: true };
 		for (let level = 0; level < 22; level++) node = { a: node, b: node };
