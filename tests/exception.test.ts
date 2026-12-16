@@ -461,4 +461,102 @@ describe("format", () => {
 			/x'\.\.\. 5 more characters \]$/,
 		);
 	});
+
+	it("names subclasses, null prototypes and tags as util.inspect does", () => {
+		class Weight extends Number {}
+		class Pattern extends RegExp {}
+		const tagged = new Number(4);
+		Object.defineProperty(tagged, Symbol.toStringTag, { value: "Kilos" });
+		const bare = Object.assign(Object.create(null), { a: 1 });
+		const bag = Object.assign(Object.create(null), { a: 1 });
+		Object.defineProperty(bag, Symbol.toStringTag, { value: "Bag" });
+		const tool = function sharpen() {};
+		Object.defineProperty(tool, Symbol.toStringTag, { value: "Tool" });
+		const written: Array<[unknown, string]> = [
+			[new Weight(3), "[Number (Weight): 3]"],
+			[
+				Object.setPrototypeOf(new Number(3), null),
+				"[Number (null prototype): 3]",
+			],
+			[tagged, "[Number: 4] [Kilos]"],
+			[Object.setPrototypeOf(/a/g, null), "[RegExp: null prototype] /a/g"],
+			[new Pattern("a", "g"), "Pattern /a/g"],
+			[bare, "[Object: null prototype] { a: 1 }"],
+			[bag, "[Object: null prototype] [Bag] { a: 1 }"],
+			// A tag the object holds as its own enumerable key is a key, not a tag.
+			[
+				{ [Symbol.toStringTag]: "Own", a: 1 },
+				"{ a: 1, Symbol(Symbol.toStringTag): 'Own' }",
+			],
+			[
+				Object.setPrototypeOf(function lone() {}, null),
+				"[Function (null prototype): lone]",
+			],
+			[tool, "[Function: sharpen] [Tool]"],
+			[
+				Object.setPrototypeOf(class Lone {}, null),
+				"[class Lone extends [null prototype]]",
+			],
+			[new Date(Number.NaN), "Invalid Date"],
+			// Past the depth, each is named, not opened.
+			[
+				{ a: { b: { c: Object.assign(new Number(1), { unit: "kg" }) } } },
+				"{ a: { b: { c: [Number] } } }",
+			],
+			[
+				{ a: { b: { c: bare } } },
+				"{ a: { b: { c: [Object: null prototype] } } }",
+			],
+			[
+				{ a: { b: { c: bag } } },
+				"{ a: { b: { c: [Object: null prototype] [Bag] } } }",
+			],
+		];
+		for (const [value, text] of written)
+			expect(format("%O", [value])).toBe(text);
+		expect(format("%d", [Symbol("s")])).toBe("NaN");
+	});
+
+	it("writes holes, accessors and quotes as util.inspect does", () => {
+		// biome-ignore lint/suspicious/noSparseArray: the hole is what is written
+		expect(format("%O", [[1, , 3]])).toBe("[ 1, <1 empty item>, 3 ]");
+		expect(
+			format("%O", [
+				{
+					set only(_value: number) {},
+					get both(): number {
+						return 1;
+					},
+					set both(_value: number) {},
+				},
+			]),
+		).toBe("{ only: [Setter], both: [Getter/Setter] }");
+		expect(
+			format("%O", [[`it's "q"`, `it's "q" \`b\``, "a\\b", "\u{1F600}"]]),
+		).toBe(`[ \`it's "q"\`, 'it\\'s "q" \`b\`', 'a\\\\b', '\u{1F600}' ]`);
+	});
+
+	it("says how much of a long buffer, typed array or string is left out", () => {
+		expect(format("%O", [new ArrayBuffer(101)])).toMatch(
+			/^ArrayBuffer \{ \[Uint8Contents\]: <(00 ){99}00 \.\.\. 1 more byte>, \[byteLength\]: 101 \}$/,
+		);
+		expect(format("%O", [new ArrayBuffer(102)])).toMatch(
+			/ \.\.\. 2 more bytes>, \[byteLength\]: 102 \}$/,
+		);
+		expect(format("%O", [["x".repeat(10_001)]])).toMatch(
+			/x'\.\.\. 1 more character \]$/,
+		);
+		// Past 10,000 indices, only the symbol keys are listed after the items
+		// (named deviation: util.inspect lists `extra` too).
+		const long = Object.assign(new Uint8Array(10_001), {
+			extra: 1,
+			[Symbol("s")]: 1,
+		});
+		expect(format("%O", [long])).toMatch(
+			/^Uint8Array\(10001\) \[ (0, ){100}\.\.\. 9901 more items, Symbol\(s\): 1 \]$/,
+		);
+		expect(format("%O", [Object.assign(new Uint8Array(2), { extra: 1 })])).toBe(
+			"Uint8Array(2) [ 0, 0, extra: 1 ]",
+		);
+	});
 });
