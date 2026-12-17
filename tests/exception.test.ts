@@ -536,6 +536,20 @@ describe("format", () => {
 		).toBe(`[ \`it's "q"\`, 'it\\'s "q" \`b\`', 'a\\\\b', '\u{1F600}' ]`);
 	});
 
+	it("writes a detached ArrayBuffer as util.inspect does", () => {
+		// ArrayBuffer.prototype.transfer is ES2024, past this project's lib.
+		const transfer: unknown = Reflect.get(ArrayBuffer.prototype, "transfer");
+		if (typeof transfer !== "function") throw new Error("no transfer()");
+		const detached = new ArrayBuffer(4);
+		Reflect.apply(transfer, detached, []);
+		expect(format("%O", [detached])).toBe(
+			"ArrayBuffer { (detached), [byteLength]: 0 }",
+		);
+		expect(format("%O", [Object.assign(detached, { x: 1 })])).toBe(
+			"ArrayBuffer { (detached), [byteLength]: 0, x: 1 }",
+		);
+	});
+
 	it("says how much of a long buffer, typed array or string is left out", () => {
 		expect(format("%O", [new ArrayBuffer(101)])).toMatch(
 			/^ArrayBuffer \{ \[Uint8Contents\]: <(00 ){99}00 \.\.\. 1 more byte>, \[byteLength\]: 101 \}$/,

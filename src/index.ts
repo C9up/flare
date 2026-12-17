@@ -481,7 +481,7 @@ function leading(value: object): Shape | Based | undefined {
 			keys: ownKeys(value, false),
 			items: (entries, { budget }) => {
 				entries.push(
-					spend(budget, `[Uint8Contents]: <${byteText(value, bytes)}>`),
+					spend(budget, contentsEntry(value, bytes)),
 					spend(budget, `[byteLength]: ${primitive(bytes)}`),
 				);
 			},
@@ -539,10 +539,11 @@ function byteLengthOf(value: object): number | undefined {
 }
 
 /**
- * The first `ARRAY_ITEMS` bytes of a buffer in hex, as util.inspect writes
- * them (`00 ff ... 3 more bytes`); `(detached)` when they cannot be read.
+ * A buffer's contents entry as util.inspect writes it: its first
+ * `ARRAY_ITEMS` bytes in hex (`[Uint8Contents]: <00 ff ... 3 more bytes>`),
+ * or `(detached)` in place of the whole entry when they cannot be read.
  */
-function byteText(buffer: object, length: number): string {
+function contentsEntry(buffer: object, length: number): string {
 	const view: unknown = attempt(
 		() => Reflect.construct(Uint8Array, [buffer]),
 		undefined,
@@ -553,9 +554,11 @@ function byteText(buffer: object, length: number): string {
 	for (let index = 0; index < shown; index++)
 		hex.push((view[index] ?? 0).toString(16).padStart(2, "0"));
 	const more = length - shown;
-	return more > 0
-		? `${hex.join(" ")} ... ${more} more byte${more === 1 ? "" : "s"}`
-		: hex.join(" ");
+	const text =
+		more > 0
+			? `${hex.join(" ")} ... ${more} more byte${more === 1 ? "" : "s"}`
+			: hex.join(" ");
+	return `[Uint8Contents]: <${text}>`;
 }
 
 const WEAK_MAP_HAS = WeakMap.prototype.has;
