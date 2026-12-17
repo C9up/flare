@@ -1,6 +1,6 @@
 {
   "name": "@c9up/flare",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Flare \u2014 exceptions for the Ream ecosystem: an Exception class carrying a code, an HTTP status and a help text, and createError() to declare an error in one line. No dependency; runs in Node.js, browsers and React Native",
   "license": "MIT",
   "type": "module",
